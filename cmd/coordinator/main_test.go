@@ -308,7 +308,7 @@ func TestTraceIDGoesToReplicas(t *testing.T) {
 
 func TestTokenRequired(t *testing.T) {
 	srv := newServer()
-	srv.token = "secret"
+	srv.tokens, _ = parseTokens("", "secret")
 	c := httptest.NewServer(srv.routes())
 	defer c.Close()
 

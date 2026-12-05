@@ -1,6 +1,6 @@
 # ADR-0008: CI/CD with GitHub Actions
 
-**Status:** Accepted
+**Status:** Accepted, since ADR-0024 the pipeline builds a Docker image instead of the Linux binaries
 
 ## Context
 The pipeline has to deploy infra and app. Sandbox credentials work only 3 hours, and IAM is read-only.

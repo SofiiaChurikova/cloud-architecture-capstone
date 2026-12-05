@@ -1,6 +1,6 @@
 # ADR-0007: Shards get the code from S3
 
-**Status:** Accepted
+**Status:** Accepted, since ADR-0024 the shards get a Docker image from S3 instead of a binary
 
 ## Context
 The shards are in the private subnets from M1, there is no internet there. But a shard has to download the Go binary when it starts. This was point 1.1 in the M1 AI review.

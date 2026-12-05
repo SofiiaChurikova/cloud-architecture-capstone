@@ -5,21 +5,23 @@ Parameters:
   NetworkStackName:
     Type: String
     Default: capstone-network
-  CoordinatorBinaryUrl:
+  ImageUrl:
     Type: String
     NoEcho: true
-  ShardBinaryUrl:
-    Type: String
-    NoEcho: true
+    Description: Presigned S3 URL of the kvstore Docker image (docker save | gzip), built by the pipeline
   MonitoringConfigUrl:
     Type: String
     NoEcho: true
     Description: monitoring/ folder as tar.gz (Prometheus config, alerts, Grafana dashboard)
-  ApiToken:
+  ApiTokens:
     Type: String
     NoEcho: true
     Default: ""
-    Description: Token for the /tables API, empty = no token needed
+    Description: 'API tokens with rights, "name:token:scopes[:max_deletes];..." (ADR-0023), empty = no token needed'
+  DeleteWindow:
+    Type: String
+    Default: 1h
+    Description: Window for the per-token delete limit
   ClientCidr:
     Type: String
     Default: 0.0.0.0/0
@@ -45,7 +47,8 @@ Parameters:
     Description: How many shards (3 instances each). The autoscaler changes it (ADR-0020)
   AmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id
+    Description: ECS-optimized Amazon Linux 2023, it already has Docker (the private subnets have no internet to install it)
 
 Conditions:
   TwoShards: !Equals [!Ref ShardCount, 2]
@@ -136,7 +139,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 0
         - !Split
@@ -150,26 +153,24 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
-          curl -fsSL -o /usr/local/bin/coordinator "${CoordinatorBinaryUrl}"
-          chmod +x /usr/local/bin/coordinator
-          cat > /etc/systemd/system/coordinator.service <<EOT
-          [Service]
-          Environment=PORT=8080
-          Environment=INTERNAL_PORT=9080
-          Environment=W=${WriteQuorum}
-          Environment=R=${ReadQuorum}
-          Environment=EXPECTED_SHARDS=shard-1
-          Environment=ALLOWED_SHARDS=shard-1,shard-2
-          Environment=DATA_DIR=/var/lib/kvcoord
-          Environment=API_TOKEN=${ApiToken}
-          ExecStart=/usr/local/bin/coordinator
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
+          set -euxo pipefail
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          curl -fsSL "${ImageUrl}" | gunzip | docker load
+          mkdir -p /var/lib/kvcoord
+          cat > /etc/kvstore.env <<EOT
+          PORT=8080
+          INTERNAL_PORT=9080
+          W=${WriteQuorum}
+          R=${ReadQuorum}
+          EXPECTED_SHARDS=shard-1
+          ALLOWED_SHARDS=shard-1,shard-2
+          DATA_DIR=/data
+          API_TOKENS=${ApiTokens}
+          DELETE_WINDOW=${DeleteWindow}
           EOT
-          systemctl enable --now coordinator
+          docker run -d --name coordinator --restart=always --network host --env-file /etc/kvstore.env \
+            -v /var/lib/kvcoord:/data --log-opt max-size=50m kvstore:current coordinator
 
   Shard1A:
     Type: AWS::EC2::Instance
@@ -180,7 +181,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 0
         - !Split
@@ -194,26 +195,23 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
-          curl -fsSL -o /usr/local/bin/shard "${ShardBinaryUrl}"
-          chmod +x /usr/local/bin/shard
+          set -euxo pipefail
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          curl -fsSL "${ImageUrl}" | gunzip | docker load
           TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
           IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
-          cat > /etc/systemd/system/shard.service <<EOT
-          [Service]
-          Environment=SHARD_ID=shard-1
-          Environment=REPLICA_ID=shard-1-a
-          Environment=ROLE=leader
-          Environment=DATA_DIR=/var/lib/kvnode
-          Environment=ADVERTISE_ADDR=http://$IP:8081
-          Environment=COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
-          ExecStart=/usr/local/bin/shard
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
+          mkdir -p /var/lib/kvnode
+          cat > /etc/kvstore.env <<EOT
+          SHARD_ID=shard-1
+          REPLICA_ID=shard-1-a
+          ROLE=leader
+          DATA_DIR=/data
+          ADVERTISE_ADDR=http://$IP:8081
+          COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
           EOT
-          systemctl enable --now shard
+          docker run -d --name shard --restart=always --network host --env-file /etc/kvstore.env \
+            -v /var/lib/kvnode:/data --log-opt max-size=50m kvstore:current shard
 
   Shard1B:
     Type: AWS::EC2::Instance
@@ -224,7 +222,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 1
         - !Split
@@ -238,27 +236,24 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
-          curl -fsSL -o /usr/local/bin/shard "${ShardBinaryUrl}"
-          chmod +x /usr/local/bin/shard
+          set -euxo pipefail
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          curl -fsSL "${ImageUrl}" | gunzip | docker load
           TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
           IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
-          cat > /etc/systemd/system/shard.service <<EOT
-          [Service]
-          Environment=SHARD_ID=shard-1
-          Environment=REPLICA_ID=shard-1-b
-          Environment=ROLE=follower
-          Environment=LEADER_URL=http://${Shard1A.PrivateIp}:8081
-          Environment=DATA_DIR=/var/lib/kvnode
-          Environment=ADVERTISE_ADDR=http://$IP:8081
-          Environment=COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
-          ExecStart=/usr/local/bin/shard
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
+          mkdir -p /var/lib/kvnode
+          cat > /etc/kvstore.env <<EOT
+          SHARD_ID=shard-1
+          REPLICA_ID=shard-1-b
+          ROLE=follower
+          LEADER_URL=http://${Shard1A.PrivateIp}:8081
+          DATA_DIR=/data
+          ADVERTISE_ADDR=http://$IP:8081
+          COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
           EOT
-          systemctl enable --now shard
+          docker run -d --name shard --restart=always --network host --env-file /etc/kvstore.env \
+            -v /var/lib/kvnode:/data --log-opt max-size=50m kvstore:current shard
 
   Shard1C:
     Type: AWS::EC2::Instance
@@ -269,7 +264,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 0
         - !Split
@@ -283,27 +278,24 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
-          curl -fsSL -o /usr/local/bin/shard "${ShardBinaryUrl}"
-          chmod +x /usr/local/bin/shard
+          set -euxo pipefail
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          curl -fsSL "${ImageUrl}" | gunzip | docker load
           TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
           IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
-          cat > /etc/systemd/system/shard.service <<EOT
-          [Service]
-          Environment=SHARD_ID=shard-1
-          Environment=REPLICA_ID=shard-1-c
-          Environment=ROLE=follower
-          Environment=LEADER_URL=http://${Shard1A.PrivateIp}:8081
-          Environment=DATA_DIR=/var/lib/kvnode
-          Environment=ADVERTISE_ADDR=http://$IP:8081
-          Environment=COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
-          ExecStart=/usr/local/bin/shard
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
+          mkdir -p /var/lib/kvnode
+          cat > /etc/kvstore.env <<EOT
+          SHARD_ID=shard-1
+          REPLICA_ID=shard-1-c
+          ROLE=follower
+          LEADER_URL=http://${Shard1A.PrivateIp}:8081
+          DATA_DIR=/data
+          ADVERTISE_ADDR=http://$IP:8081
+          COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
           EOT
-          systemctl enable --now shard
+          docker run -d --name shard --restart=always --network host --env-file /etc/kvstore.env \
+            -v /var/lib/kvnode:/data --log-opt max-size=50m kvstore:current shard
 
   Shard2A:
     Type: AWS::EC2::Instance
@@ -315,7 +307,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 1
         - !Split
@@ -329,26 +321,23 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
-          curl -fsSL -o /usr/local/bin/shard "${ShardBinaryUrl}"
-          chmod +x /usr/local/bin/shard
+          set -euxo pipefail
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          curl -fsSL "${ImageUrl}" | gunzip | docker load
           TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
           IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
-          cat > /etc/systemd/system/shard.service <<EOT
-          [Service]
-          Environment=SHARD_ID=shard-2
-          Environment=REPLICA_ID=shard-2-a
-          Environment=ROLE=leader
-          Environment=DATA_DIR=/var/lib/kvnode
-          Environment=ADVERTISE_ADDR=http://$IP:8081
-          Environment=COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
-          ExecStart=/usr/local/bin/shard
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
+          mkdir -p /var/lib/kvnode
+          cat > /etc/kvstore.env <<EOT
+          SHARD_ID=shard-2
+          REPLICA_ID=shard-2-a
+          ROLE=leader
+          DATA_DIR=/data
+          ADVERTISE_ADDR=http://$IP:8081
+          COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
           EOT
-          systemctl enable --now shard
+          docker run -d --name shard --restart=always --network host --env-file /etc/kvstore.env \
+            -v /var/lib/kvnode:/data --log-opt max-size=50m kvstore:current shard
 
   Shard2B:
     Type: AWS::EC2::Instance
@@ -360,7 +349,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 0
         - !Split
@@ -374,27 +363,24 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
-          curl -fsSL -o /usr/local/bin/shard "${ShardBinaryUrl}"
-          chmod +x /usr/local/bin/shard
+          set -euxo pipefail
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          curl -fsSL "${ImageUrl}" | gunzip | docker load
           TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
           IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
-          cat > /etc/systemd/system/shard.service <<EOT
-          [Service]
-          Environment=SHARD_ID=shard-2
-          Environment=REPLICA_ID=shard-2-b
-          Environment=ROLE=follower
-          Environment=LEADER_URL=http://${Shard2A.PrivateIp}:8081
-          Environment=DATA_DIR=/var/lib/kvnode
-          Environment=ADVERTISE_ADDR=http://$IP:8081
-          Environment=COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
-          ExecStart=/usr/local/bin/shard
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
+          mkdir -p /var/lib/kvnode
+          cat > /etc/kvstore.env <<EOT
+          SHARD_ID=shard-2
+          REPLICA_ID=shard-2-b
+          ROLE=follower
+          LEADER_URL=http://${Shard2A.PrivateIp}:8081
+          DATA_DIR=/data
+          ADVERTISE_ADDR=http://$IP:8081
+          COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
           EOT
-          systemctl enable --now shard
+          docker run -d --name shard --restart=always --network host --env-file /etc/kvstore.env \
+            -v /var/lib/kvnode:/data --log-opt max-size=50m kvstore:current shard
 
   Shard2C:
     Type: AWS::EC2::Instance
@@ -406,7 +392,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 1
         - !Split
@@ -420,27 +406,24 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
-          curl -fsSL -o /usr/local/bin/shard "${ShardBinaryUrl}"
-          chmod +x /usr/local/bin/shard
+          set -euxo pipefail
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          curl -fsSL "${ImageUrl}" | gunzip | docker load
           TOKEN=$(curl -sX PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
           IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
-          cat > /etc/systemd/system/shard.service <<EOT
-          [Service]
-          Environment=SHARD_ID=shard-2
-          Environment=REPLICA_ID=shard-2-c
-          Environment=ROLE=follower
-          Environment=LEADER_URL=http://${Shard2A.PrivateIp}:8081
-          Environment=DATA_DIR=/var/lib/kvnode
-          Environment=ADVERTISE_ADDR=http://$IP:8081
-          Environment=COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
-          ExecStart=/usr/local/bin/shard
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
+          mkdir -p /var/lib/kvnode
+          cat > /etc/kvstore.env <<EOT
+          SHARD_ID=shard-2
+          REPLICA_ID=shard-2-c
+          ROLE=follower
+          LEADER_URL=http://${Shard2A.PrivateIp}:8081
+          DATA_DIR=/data
+          ADVERTISE_ADDR=http://$IP:8081
+          COORDINATOR_URL=http://${Coordinator.PrivateIp}:9080
           EOT
-          systemctl enable --now shard
+          docker run -d --name shard --restart=always --network host --env-file /etc/kvstore.env \
+            -v /var/lib/kvnode:/data --log-opt max-size=50m kvstore:current shard
 
   Monitoring:
     Type: AWS::EC2::Instance
@@ -451,7 +434,7 @@ Resources:
         - DeviceName: /dev/xvda
           Ebs:
             VolumeType: gp2
-            VolumeSize: 8
+            VolumeSize: 30
       SubnetId: !Select
         - 1
         - !Split
@@ -465,36 +448,24 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -eux
+          set -euxo pipefail
           echo "${Coordinator.PrivateIp} coordinator" >> /etc/hosts
           echo "127.0.0.1 prometheus" >> /etc/hosts
-          mkdir -p /opt/monitoring /opt/prometheus /opt/grafana /var/lib/prometheus /var/lib/grafana
+          systemctl disable --now ecs || true
+          systemctl enable --now docker
+          mkdir -p /opt/monitoring /var/lib/prometheus /var/lib/grafana
+          chown 65534:65534 /var/lib/prometheus
+          chown 472:0 /var/lib/grafana
           curl -fsSL "${MonitoringConfigUrl}" | tar -xz -C /opt/monitoring
-          curl -fsSL https://github.com/prometheus/prometheus/releases/download/v2.53.3/prometheus-2.53.3.linux-amd64.tar.gz | tar -xz -C /opt/prometheus --strip-components=1
-          curl -fsSL https://dl.grafana.com/oss/release/grafana-11.3.0.linux-amd64.tar.gz | tar -xz -C /opt/grafana --strip-components=1
-          cat > /etc/systemd/system/prometheus.service <<EOT
-          [Service]
-          ExecStart=/opt/prometheus/prometheus --config.file=/opt/monitoring/prometheus.yml --storage.tsdb.path=/var/lib/prometheus --storage.tsdb.retention.time=3d
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
-          EOT
-          cat > /etc/systemd/system/grafana.service <<EOT
-          [Service]
-          WorkingDirectory=/opt/grafana
-          Environment=GF_PATHS_PROVISIONING=/opt/monitoring/grafana/provisioning
-          Environment=GF_PATHS_DATA=/var/lib/grafana
-          Environment=GF_AUTH_ANONYMOUS_ENABLED=true
-          Environment=GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
-          Environment=GF_AUTH_DISABLE_LOGIN_FORM=true
-          ExecStart=/opt/grafana/bin/grafana server --homepath /opt/grafana
-          Restart=always
-          LogRateLimitIntervalSec=0
-          [Install]
-          WantedBy=multi-user.target
-          EOT
-          systemctl enable --now prometheus grafana
+          docker run -d --name prometheus --restart=always --network host \
+            -v /opt/monitoring:/opt/monitoring:ro -v /var/lib/prometheus:/prometheus --log-opt max-size=50m \
+            prom/prometheus:v2.53.3 --config.file=/opt/monitoring/prometheus.yml \
+            --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=3d
+          docker run -d --name grafana --restart=always --network host \
+            -e GF_PATHS_PROVISIONING=/opt/monitoring/grafana/provisioning \
+            -e GF_AUTH_ANONYMOUS_ENABLED=true -e GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer -e GF_AUTH_DISABLE_LOGIN_FORM=true \
+            -v /opt/monitoring:/opt/monitoring:ro -v /var/lib/grafana:/var/lib/grafana --log-opt max-size=50m \
+            grafana/grafana:11.3.0
 
 Outputs:
   CoordinatorUrl:

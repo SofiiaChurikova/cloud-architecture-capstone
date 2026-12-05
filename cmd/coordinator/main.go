@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -35,7 +34,18 @@ func main() {
 	internalPort := env("INTERNAL_PORT", "9080")
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)).With("service", "coordinator"))
 	s := newServer()
-	s.token = os.Getenv("API_TOKEN")
+	tokens, err := parseTokens(os.Getenv("API_TOKENS"), os.Getenv("API_TOKEN"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	s.tokens = tokens
+	if v := os.Getenv("DELETE_WINDOW"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			log.Fatalf("DELETE_WINDOW %q is not a duration like 1h", v)
+		}
+		s.deleteWindow = d
+	}
 	s.W = envInt("W", 2)
 	s.R = envInt("R", 2)
 	if v := os.Getenv("ALLOWED_SHARDS"); v != "" {
@@ -49,7 +59,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	log.Printf("coordinator listening on :%s, N=%d W=%d R=%d, expected shards %v, %d tables, token required: %v", port, N, s.W, s.R, s.expected, len(s.tables), s.token != "")
+	log.Printf("coordinator listening on :%s, N=%d W=%d R=%d, expected shards %v, %d tables, %d API tokens", port, N, s.W, s.R, s.expected, len(s.tables), len(s.tokens))
 	go func() { log.Fatal(http.ListenAndServe(":"+internalPort, s.internalRoutes())) }()
 	log.Fatal(http.ListenAndServe(":"+port, s.routes()))
 }
@@ -89,12 +99,14 @@ func (s *server) alive(r Replica) bool {
 }
 
 type server struct {
-	W, R      int
-	expected  []string
-	allowed   []string
-	deadAfter time.Duration
-	tablesAt  string
-	token     string
+	W, R         int
+	expected     []string
+	allowed      []string
+	deadAfter    time.Duration
+	tablesAt     string
+	tokens       []*apiToken
+	deleteWindow time.Duration
+	clock        func() time.Time
 
 	mu     sync.RWMutex
 	tables map[string]Table
@@ -140,6 +152,9 @@ func newServer() *server {
 		grace:      10 * time.Second,
 		retryWait:  time.Second,
 		moveClient: &http.Client{Timeout: time.Minute},
+
+		deleteWindow: time.Hour,
+		clock:        time.Now,
 	}
 	s.reg.Add(s.writeMetrics)
 	s.metrics = metrics.New(s.reg, slog.Default())
@@ -148,12 +163,12 @@ func newServer() *server {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /tables", s.auth(s.listTables))
-	mux.Handle("PUT /tables/{table}", s.auth(s.createTable))
-	mux.Handle("GET /tables/{table}", s.auth(s.getTable))
-	mux.Handle("/tables/{table}/items/{key}", s.auth(s.item))
-	mux.Handle("POST /admin/shards/{id}/drain", s.auth(s.drain))
-	mux.Handle("GET /admin/migration", s.auth(s.migrationState))
+	mux.Handle("GET /tables", s.auth(scopeRead, s.listTables))
+	mux.Handle("PUT /tables/{table}", s.auth(scopeAdmin, s.createTable))
+	mux.Handle("GET /tables/{table}", s.auth(scopeRead, s.getTable))
+	mux.Handle("/tables/{table}/items/{key}", s.authBy(func(r *http.Request) string { return itemScope(r.Method) }, s.item))
+	mux.Handle("POST /admin/shards/{id}/drain", s.auth(scopeAdmin, s.drain))
+	mux.Handle("GET /admin/migration", s.auth(scopeAdmin, s.migrationState))
 	mux.HandleFunc("GET /health", s.health)
 	mux.HandleFunc("GET /version", s.versionInfo)
 	return s.metrics.Wrap(mux)
@@ -184,16 +199,6 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 	shards := len(s.ring.Shards())
 	move := s.status()
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "shards": shards, "replicas": replicas, "n": N, "w": s.W, "r": s.R, "migration": move.State, "move": move, "version": version})
-}
-
-func (s *server) auth(next http.HandlerFunc) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.token)) != 1 {
-			http.Error(w, "missing or wrong token", http.StatusUnauthorized)
-			return
-		}
-		next(w, r)
-	})
 }
 
 func (s *server) listTables(w http.ResponseWriter, r *http.Request) {

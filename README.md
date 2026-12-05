@@ -65,7 +65,7 @@ Starting the shard-2 containers again with empty data puts shard-2 back on the r
 The pipeline deploys the stack with `ShardCount=2` (8 instances). Then on my laptop, with the lab credentials (`AWS_PROFILE=aws-sandbox`):
 
 ```bash
-KV_TOKEN=$TOKEN ./bin/autoscaler --prometheus http://<monitoring-ip>:9090 --coordinator http://<coordinator-ip>:8080
+KV_TOKEN=<autoscaler token> ./bin/autoscaler --prometheus http://<monitoring-ip>:9090 --coordinator http://<coordinator-ip>:8080
 ```
 
 It goes down to 1 shard after 5 minutes without load and back to 2 when write p99 is above 60 ms for 2 minutes (ADR-0020). `--dry-run` only logs the decisions.
@@ -92,7 +92,7 @@ curl localhost:9080/internal/targets                                    # what P
 
 Grafana: http://localhost:3000/d/kvstore. Alerts: http://localhost:9090/alerts. Stop a replica (`docker compose stop shard-1-c`) and `NodeDown`, `ShardMissingReplicas` and `ReplicationLag` fire in about a minute.
 
-With `API_TOKEN` set on the coordinator, `/tables` needs `Authorization: Bearer <token>`. `/internal/*` and `/metrics` are only on the internal port 9080, which in AWS only the replicas and the monitoring node can reach.
+With tokens set on the coordinator, `/tables` and `/admin` need `Authorization: Bearer <token>`. Every client has its own token with its own rights (`API_TOKENS="name:token:scopes[:max_deletes];..."`, scopes `read`, `write`, `delete`, `admin` or `*`): no token = 401, no right = 403, over the delete limit = 429 (ADR-0023). The old `API_TOKEN` still works as one token with all rights. `/internal/*` and `/metrics` are only on the internal port 9080, which in AWS only the replicas and the monitoring node can reach.
 
 MCP server for Claude Desktop: `docs/m4/mcp.md`.
 
@@ -100,7 +100,7 @@ Output of my run: `docs/m4/evidence/local-run.md`.
 
 ### In AWS
 
-New credentials in the repo secrets, and an `API_TOKEN` secret for the store. Push to `main`, the pipeline recreates `capstone-app`, now with 8 instances. The stack outputs have the coordinator, Prometheus and Grafana URLs.
+New credentials in the repo secrets, and an `API_TOKENS` secret for the store, for example `agent:<t1>:read,write,delete:5;autoscaler:<t2>:read,admin;bench:<t3>:read,write,admin;me:<t4>:*` (make each token with `openssl rand -hex 32`). Push to `main`, the pipeline recreates `capstone-app`, now with 8 instances. The stack outputs have the coordinator, Prometheus and Grafana URLs.
 
 ```bash
 curl http://<coordinator-ip>:8080/health                     # "shards":2,"replicas":6
@@ -184,7 +184,7 @@ gh secret set AWS_SESSION_TOKEN
 ```
 
 Then push to `main` (or run the workflow by hand). Build + tests run on every push, deploy only from `main`:
-upload binaries to S3 -> deploy `capstone-network` -> recreate `capstone-app`. The coordinator URL is in the stack outputs.
+build the Docker image (`docker save`) -> upload it to S3 -> deploy `capstone-network` -> recreate `capstone-app`. Every instance loads the image and runs it with `docker run` (ADR-0024); logs: `sudo docker logs coordinator` / `sudo docker logs shard`. The coordinator URL is in the stack outputs.
 
 ```bash
 aws cloudformation describe-stacks --stack-name capstone-app --query 'Stacks[0].Outputs'

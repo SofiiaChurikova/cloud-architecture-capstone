@@ -14,17 +14,18 @@ jobs:
           go-version: "1.22"
       - run: go vet ./...
       - run: go test ./...
-      - name: Build binaries
+      - name: Build the laptop binaries (MCP, ops MCP, autoscaler) and pack the monitoring config
         run: |
           mkdir -p out
-          V="-X main.version=${GITHUB_SHA::7}"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$V" -o out/coordinator ./cmd/coordinator
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$V" -o out/shard ./cmd/shard
           for c in mcp opsmcp autoscaler; do
             CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o out/$c-darwin-amd64 ./cmd/$c
             CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o out/$c-darwin-arm64 ./cmd/$c
           done
           tar -czf out/monitoring.tar.gz -C monitoring .
+      - name: Build the Docker image
+        run: |
+          docker build --build-arg VERSION=${GITHUB_SHA::7} -t kvstore:current -t kvstore:${GITHUB_SHA::7} .
+          docker save kvstore:current | gzip > out/kvstore-image.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: binaries
@@ -38,7 +39,7 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
-      API_TOKEN: ${{ secrets.API_TOKEN }}
+      API_TOKENS: ${{ secrets.API_TOKENS }}
       AWS_DEFAULT_REGION: us-east-1
     steps:
       - uses: actions/checkout@v4
@@ -47,18 +48,16 @@ jobs:
           name: binaries
           path: out/
 
-      - name: Upload binaries to S3
+      - name: Upload the image and configs to S3
         run: |
           account=$(aws sts get-caller-identity --query Account --output text)
           bucket="capstone-code-$account"
           aws s3api head-bucket --bucket "$bucket" 2>/dev/null || aws s3 mb "s3://$bucket"
           aws s3api put-bucket-versioning --bucket "$bucket" --versioning-configuration Status=Enabled
-          aws s3 cp out/coordinator "s3://$bucket/$GITHUB_SHA/coordinator"
-          aws s3 cp out/shard "s3://$bucket/$GITHUB_SHA/shard"
+          aws s3 cp out/kvstore-image.tar.gz "s3://$bucket/$GITHUB_SHA/kvstore-image.tar.gz"
           aws s3 cp out/monitoring.tar.gz "s3://$bucket/$GITHUB_SHA/monitoring.tar.gz"
           {
-            echo "COORDINATOR_URL=$(aws s3 presign "s3://$bucket/$GITHUB_SHA/coordinator" --expires-in 14400)"
-            echo "SHARD_URL=$(aws s3 presign "s3://$bucket/$GITHUB_SHA/shard" --expires-in 14400)"
+            echo "IMAGE_URL=$(aws s3 presign "s3://$bucket/$GITHUB_SHA/kvstore-image.tar.gz" --expires-in 14400)"
             echo "MONITORING_URL=$(aws s3 presign "s3://$bucket/$GITHUB_SHA/monitoring.tar.gz" --expires-in 14400)"
           } >> "$GITHUB_ENV"
 
@@ -72,7 +71,7 @@ jobs:
           aws cloudformation delete-stack --stack-name capstone-app
           aws cloudformation wait stack-delete-complete --stack-name capstone-app
           aws cloudformation deploy --stack-name capstone-app --template-file infra/app.yaml \
-            --parameter-overrides "CoordinatorBinaryUrl=$COORDINATOR_URL" "ShardBinaryUrl=$SHARD_URL" \
-              "MonitoringConfigUrl=$MONITORING_URL" "ApiToken=$API_TOKEN"
+            --parameter-overrides "ImageUrl=$IMAGE_URL" \
+              "MonitoringConfigUrl=$MONITORING_URL" "ApiTokens=$API_TOKENS"
           aws cloudformation describe-stacks --stack-name capstone-app \
             --query "Stacks[0].Outputs" --output table

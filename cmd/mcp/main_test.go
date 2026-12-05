@@ -277,3 +277,28 @@ func TestAnnotations(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreDeniesWithReason(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusForbidden, "no right"},
+		{http.StatusTooManyRequests, "delete limit"},
+	} {
+		store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				http.Error(w, "denied", c.status)
+				return
+			}
+			w.Header().Set("X-Version", "7")
+			w.Write([]byte(`{"id":"42"}`))
+		}))
+		s := newTestServer(t, store.URL, "tok")
+		r := call(t, s, "delete_item", `{"table":"users","key":"42","confirm":true}`)
+		store.Close()
+		if !r.IsError || !strings.Contains(r.Content[0].Text, c.want) {
+			t.Errorf("%d: want a tool error with %q, got %+v", c.status, c.want, r)
+		}
+	}
+}
