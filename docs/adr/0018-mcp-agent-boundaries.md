@@ -1,6 +1,6 @@
 # ADR-0018: What an agent may do through MCP
 
-**Status:** Accepted
+**Status:** Accepted, token part replaced by ADR-0023 (one token per client, with rights and a delete limit)
 
 ## Context
 M4 asks to open the store to AI agents over MCP with EXISTS / CREATE / READ / DELETE tools, and to decide what an agent may and may not do and how it is authorised. An agent follows text it reads, so data in the store can contain instructions (prompt injection). Whatever a tool allows, the agent may do by mistake.

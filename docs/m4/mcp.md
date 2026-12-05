@@ -38,7 +38,7 @@ Settings - Developer - Edit Config, then add to `claude_desktop_config.json`:
       "command": "/Users/macbook/Desktop/cloud-architecture-capstone/bin/mcp",
       "env": {
         "KV_URL": "http://<coordinator-ip>:8080",
-        "KV_TOKEN": "<the API_TOKEN secret>"
+        "KV_TOKEN": "<the agent token from API_TOKENS>"
       }
     }
   }
@@ -50,3 +50,8 @@ Restart Claude Desktop, the `kvstore` tools show up in the tools menu.
 ## Protocol
 
 MCP over stdio is JSON-RPC 2.0, one message per line. The server answers `initialize`, `ping`, `tools/list` and `tools/call`, and ignores notifications. I wrote it without the Go SDK: it's 4 methods, and the SDK pulls in packages from `golang.org/x` that I couldn't download in my build environment. I checked it with the official MCP client (Python `mcp` package) against a local cluster, see `docs/m4/evidence/local-run.md`.
+
+## Token
+
+The agent has its own token in `API_TOKENS` (ADR-0023), with `read,write,delete` and a limit of 5 deletes per hour. It can't create tables or call `/admin`. If the coordinator says no, the agent gets a tool error: `403` = "this token has no right for this action", `429` = "the delete limit for this token is reached". The MCP server still has its own limit of 5 deletes per session, so there are two checks.
+

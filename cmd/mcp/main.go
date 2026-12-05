@@ -182,8 +182,13 @@ func (c *client) do(ctx context.Context, method, path string, body []byte) (answ
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode == http.StatusUnauthorized {
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
 		return answer{}, errors.New("the store refused the token, check KV_TOKEN")
+	case http.StatusForbidden:
+		return answer{}, errors.New("this token has no right for this action, ask the user")
+	case http.StatusTooManyRequests:
+		return answer{}, errors.New("the delete limit for this token is reached, try again later or ask the user")
 	}
 	return answer{status: resp.StatusCode, version: resp.Header.Get("X-Version"), body: b}, nil
 }
